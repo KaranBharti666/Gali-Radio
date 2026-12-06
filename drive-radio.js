@@ -367,6 +367,37 @@
         });
       }
     }
+    root.playRegion = (region) => {
+      const run = (songs) => {
+        const folderMatches = songs.filter(song => {
+          const folder = normalizeText(song.folderPath || song.folderName || "");
+          return (region.folders || []).some(name => folder.includes(normalizeText(name)));
+        });
+        const source = folderMatches.length ? folderMatches : songs;
+        const words = (region.words || []).map(normalizeText);
+        const matches = source.filter(song => {
+          const text = normalizeText([song.title, song.filename, song.artist, song.folderPath].join(" "));
+          return words.some(word => word && text.includes(word));
+        });
+        allSongs = matches;
+        renderList();
+        if (!matches.length) {
+          status.textContent = "Is region ke matching gaane abhi Drive library mein nahi mile. Folder mein " + region.language + " songs add karein.";
+          currentTitle.textContent = region.title + " · No matching tracks yet";
+          currentArtist.textContent = "Regional folder/title matching";
+          return;
+        }
+        status.textContent = matches.length + " regional tracks found · " + region.title;
+        playAtOffset(0);
+      };
+      if (allSongs.length) {
+        // Reload from the full catalog because the current station view may be filtered.
+        getSongs().then(run).catch(() => { status.textContent = "Regional library load nahi hui."; });
+      } else {
+        status.textContent = "Regional songs load ho rahe hain…";
+        getSongs().then(run).catch(() => { status.textContent = "Regional library load nahi hui."; });
+      }
+    };
     root.playFirst = () => playSelected((songs) => songs[0]);
     root.playRandom = () => playSelected((songs) => songs[Math.floor(Math.random() * songs.length)]);
     return root;
