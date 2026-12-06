@@ -2,7 +2,8 @@
   const SONGS_API = "https://radio-songs-api.karanbharti9541.workers.dev/songs";
   const PAGE_SIZE = 24;
   const SONGS_CACHE_KEY = "radio-gali-song-index-v4";
-  const SONGS_CACHE_TTL = 30 * 60 * 1000;
+  const SONGS_CACHE_TTL = 6 * 60 * 60 * 1000;
+  const REQUEST_TIMEOUT = 18000;
   let songsRequest;
 
   const STATION_RULES = {
@@ -50,7 +51,8 @@
       }
       return { song, score };
     }).filter(item => item.score > 0).sort((a,b) => b.score - a.score);
-    return ranked.map(item => item.song);
+    const matched = ranked.map(item => item.song);
+    return matched.length ? matched : songs;
   }
 
   function readCachedSongs() {
@@ -61,18 +63,26 @@
     return null;
   }
 
-  function fetchSongs() {
-    return fetch(SONGS_API, { cache: "force-cache" })
-      .then(response => {
+  async function fetchSongs() {
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+      try {
+        const response = await fetch(SONGS_API, { method: "GET", cache: "no-store", credentials: "omit", signal: controller.signal, headers: { Accept: "application/json" } });
         if (!response.ok) throw new Error(`Songs API returned ${response.status}`);
-        return response.json();
-      })
-      .then(data => {
+        const data = await response.json();
         if (!Array.isArray(data.songs)) throw new Error("Songs API response is missing the songs list");
         const songs = data.songs.filter(song => song && song.title && song.streamUrl);
+        if (!songs.length) throw new Error("The Drive library returned no playable songs");
         try { localStorage.setItem(SONGS_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), songs })); } catch (_) {}
         return songs;
-      });
+      } catch (error) {
+        lastError = error;
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+      } finally { clearTimeout(timeout); }
+    }
+    throw lastError || new Error("Unable to load the song library");
   }
 
   function getSongs() {
@@ -80,9 +90,9 @@
       const cached = readCachedSongs();
       if (cached) {
         songsRequest = Promise.resolve(cached);
-        fetchSongs().then(() => {}).catch(() => {});
+        fetchSongs().then(fresh => { songsRequest = Promise.resolve(fresh); }).catch(() => {});
       } else {
-        songsRequest = fetchSongs();
+        songsRequest = fetchSongs().catch(error => { songsRequest = null; throw error; });
       }
     }
     return songsRequest;
@@ -321,13 +331,21 @@
       duration.textContent = formatTime(audio.duration);
       if (Number.isFinite(audio.duration) && audio.duration > 0) seek.value = String(Math.round((audio.currentTime / audio.duration) * 1000));
     });
+    audio.addEventListener("waiting", () => { status.textContent = "Buffering… network se gaana aa raha hai."; });
+    audio.addEventListener("stalled", () => { status.textContent = "Network slow hai. Stream resume hone ka wait kar rahe hain…"; });
+    audio.addEventListener("canplay", () => { status.textContent = `Ready · ${currentTitle.textContent}`; });
     audio.addEventListener("ended", () => playAtOffset(1));
-    audio.addEventListener("error", () => { status.textContent = "Ye stream abhi unavailable hai. Koi aur gaana chunein."; });
+    audio.addEventListener("error", () => {
+      root.classList.remove("is-playing"); toggle.textContent = "▶"; toggle.setAttribute("aria-label", "Play song");
+      status.textContent = "Ye gaana abhi stream nahi ho paaya. Next dabakar agla gaana chunein.";
+      renderList();
+    });
 
     getSongs()
       .then((songs) => {
-        allSongs = songs;
+        allSongs = selectStationSongs(label, songs);
         renderList();
+        if (!allSongs.length) status.textContent = "Is station ke liye abhi gaane available nahi hain.";
       })
       .catch(() => {
         count.textContent = "Unavailable";
@@ -336,9 +354,9 @@
 
     function playSelected(selector) {
       const startPlayback = (songs) => {
-        allSongs = songs;
+        allSongs = selectStationSongs(label, songs);
         renderList();
-        const song = selector(songs);
+        const song = selector(allSongs);
         if (song) playSong(song);
       };
       if (allSongs.length) startPlayback(allSongs);
@@ -378,11 +396,10 @@
       }
     });
 
-    if (!hasStationPlayer) {
-      const existingPlayer = document.querySelector("main .player");
+    // Keep one player only. On the homepage it lives inside the existing modal.
+    if (!hasStationPlayer && !document.querySelector("main .drive-radio")) {
       const player = makePlayer(label);
-      if (existingPlayer) existingPlayer.replaceWith(player);
-      else (document.querySelector("main .grid") || document.querySelector("main"))?.append(player);
+      (document.querySelector("main .grid") || document.querySelector("main"))?.append(player);
     }
 
     document.querySelectorAll("#start, #play").forEach((startButton) => {
